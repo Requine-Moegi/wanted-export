@@ -1,0 +1,55 @@
+[plugin]
+name = "wanted-export"
+display_name = "Wanted list export"
+version = "1.0.0"
+api_version = 2
+entrypoint = "plugin:WantedExport"
+capabilities = ["scheduler", "publisher"]
+description = "Exports the albums and songs DroppedNeedle could not get yet (Wanted, retrying, failed) as JSON and CSV for a local picker app. Read only. Sends no notifications."
+author = "Proxmox Manager for Kai"
+
+[[capability]]
+id = "publisher"
+
+[schedule]
+interval_minutes = 15
+run_on_load = true
+
+[[route]]
+path = "export"
+method = "GET"
+auth = "admin"
+rate_limit_per_minute = 30
+
+[[route]]
+path = "csv"
+method = "GET"
+auth = "admin"
+rate_limit_per_minute = 30
+
+[[route]]
+path = "status"
+method = "GET"
+auth = "admin"
+rate_limit_per_minute = 30
+
+[[settings]]
+key = "dn_url"
+label = "DroppedNeedle address"
+help = "Where this plugin reaches DroppedNeedle from inside the container. Leave empty for http://127.0.0.1:8688."
+
+[[settings]]
+key = "dn_username"
+label = "DroppedNeedle username"
+help = "An admin account, so the list covers every user's requests. The plugin only reads lists with it."
+
+[[settings]]
+key = "dn_password"
+label = "DroppedNeedle password"
+help = "Kept encrypted by DroppedNeedle. Used only to sign in to this same server."
+secret = true
+
+[[settings]]
+key = "include_in_progress"
+label = "Include downloads still in progress"
+help = "Type on to also list requests that are queued or downloading right now. Empty or anything else leaves them out."

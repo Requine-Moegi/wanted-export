@@ -1,11 +1,11 @@
 [plugin]
 name = "wanted-export"
 display_name = "Wanted list export"
-version = "1.0.0"
+version = "1.0.1"
 api_version = 2
 entrypoint = "plugin:WantedExport"
 capabilities = ["scheduler", "publisher"]
-description = "Exports the albums and songs DroppedNeedle could not get yet (Wanted, retrying, failed) as JSON and CSV for a local picker app. Read only. Sends no notifications."
+description = "Exports the Wanted tab (watching and stopped albums) as JSON and CSV for a local picker app. Optional History and still-hunting rows can be added. Read only. Sends no notifications."
 author = "Proxmox Manager for Kai"
 
 [[capability]]
@@ -48,6 +48,16 @@ key = "dn_password"
 label = "DroppedNeedle password"
 help = "Kept encrypted by DroppedNeedle. Used only to sign in to this same server."
 secret = true
+
+[[settings]]
+key = "include_history"
+label = "Also include failed requests from History"
+help = "Type on to also export failed and incomplete requests from Requests > History, albums and songs, that are not already on the Wanted tab. Empty or anything else leaves them out. The default is only the Wanted tab (watching and stopped)."
+
+[[settings]]
+key = "include_retrying"
+label = "Also include still-hunting retries"
+help = "Type on to also export albums on the retry ladder (the Wanted tab's Still hunting cards) that are not already a Wanted watch. Empty or anything else leaves them out."
 
 [[settings]]
 key = "include_in_progress"

@@ -1,13 +1,15 @@
-"""wanted-export: a read-only export of what DroppedNeedle has not got yet.
+"""wanted-export: a read-only export of DroppedNeedle's Wanted tab.
 
 DroppedNeedle gives plugins no direct way to read the Wanted list, so this
 plugin signs in to the same server over its own HTTP API with an account the
-admin enters in the plugin settings, and reads three lists:
+admin enters in the plugin settings, and reads:
 
-  GET /api/v3/requests/wanted            watches (watching / stopped) + retrying
-  GET /api/v3/requests/history?status=   failed and incomplete requests
-  GET /api/v3/requests/active            (optional) requests still in progress
+  GET /api/v3/requests/wanted            watches (default: watching + stopped)
+  GET /api/v3/requests/wanted.retrying   only if "Also include still-hunting retries" is on
+  GET /api/v3/requests/history?status=   only if "Also include failed requests from History" is on
+  GET /api/v3/requests/active            only if "Include downloads still in progress" is on
   GET /api/v3/albums/{id}/tracks         the track list of each album
+  MusicBrainz WS                         fallback when DroppedNeedle returns no tracks
 
 It never changes anything in DroppedNeedle and sends no notifications. The
 snapshot is rebuilt on a schedule (a route only has 5 s) and kept in the
@@ -22,6 +24,7 @@ import json
 import os
 import time
 from datetime import datetime, timezone
+from urllib.parse import quote
 
 from droppedneedle_plugin import PluginRouteResponse, ServiceStatus
 
@@ -31,7 +34,7 @@ TRACKS_TTL = 7 * 86400
 MAX_NEW_TRACKLISTS_PER_BUILD = 60
 LOGIN_BACKOFF = 600
 RESPONSE_LIMIT = 900_000  # DroppedNeedle drops a route answer over 1 MiB
-STATUS_RANK = {"watching": 0, "retrying": 1, "stopped": 2, "failed": 3, "incomplete": 4}
+MB_UA = "wanted-export/1.0.1 (https://github.com/Requine-Moegi/wanted-export)"
 CSV_COLUMNS = [
     "type", "artist", "album", "year", "disc", "track_no", "title", "length_seconds",
     "status", "wanted_kind", "mbid", "release_group_mbid", "artist_mbid",
@@ -43,6 +46,29 @@ def _iso(epoch):
     if not epoch:
         return None
     return datetime.fromtimestamp(int(epoch), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _flag(value):
+    return str(value or "").strip().lower() in ("on", "yes", "true", "1")
+
+
+def _parse_tracks(data):
+    tracks = []
+    for t in (data or {}).get("tracks") or []:
+        title = t.get("title") or ""
+        if not title and t.get("no") is None and t.get("position") is None:
+            continue
+        length = t.get("length_seconds")
+        if length is None and t.get("length"):
+            length = round(t["length"] / 1000)
+        tracks.append({
+            "disc": t.get("disc") or t.get("disc_number") or 1,
+            "no": t.get("no") or t.get("position"),
+            "title": title,
+            "length_seconds": length,
+            "recording_mbid": t.get("recording_mbid") or t.get("recording_id"),
+        })
+    return tracks
 
 
 class AuthError(Exception):
@@ -61,6 +87,7 @@ class WantedExport:
         self._last_error = None
         self._last_attempt = None
         self._tracks_cache = {}
+        self._mb_next = 0.0
         self._load_disk()
 
     # -- settings --
@@ -74,8 +101,14 @@ class WantedExport:
     def _configured(self):
         return bool(self._s("dn_username") and self._s("dn_password"))
 
+    def _include_history(self):
+        return _flag(self._s("include_history"))
+
+    def _include_retrying(self):
+        return _flag(self._s("include_retrying"))
+
     def _in_progress(self):
-        return self._s("include_in_progress").lower() in ("on", "yes", "true", "1")
+        return _flag(self._s("include_in_progress"))
 
     # -- disk --
 
@@ -146,33 +179,108 @@ class WantedExport:
             return resp.json()
         raise AuthError("DroppedNeedle did not accept the session")
 
+    async def _mb_get(self, url):
+        wait = self._mb_next - time.time()
+        if wait > 0:
+            await asyncio.sleep(wait)
+        resp = await self.ctx.http.get(url, headers={"User-Agent": MB_UA, "Accept": "application/json"}, timeout=25.0)
+        self._mb_next = time.time() + 1.1
+        if resp.status_code != 200:
+            raise RuntimeError("MusicBrainz HTTP %s" % resp.status_code)
+        return resp.json()
+
+    async def _mb_tracklist(self, release_group_mbid):
+        """Release-group → official (or first) release → recordings."""
+        rg = await self._mb_get(
+            "https://musicbrainz.org/ws/2/release-group/%s?inc=releases&fmt=json" % quote(release_group_mbid)
+        )
+        rels = [r for r in (rg.get("releases") or []) if r.get("id")]
+        rels.sort(key=lambda r: (r.get("status") != "Official", r.get("date") or "9999"))
+        if not rels:
+            raise RuntimeError("MusicBrainz lists no releases for this album")
+        rel = await self._mb_get(
+            "https://musicbrainz.org/ws/2/release/%s?inc=recordings&fmt=json" % quote(rels[0]["id"])
+        )
+        tracks = []
+        for media in rel.get("media") or []:
+            disc = media.get("position") or 1
+            for t in media.get("tracks") or []:
+                rec = t.get("recording") or {}
+                length = t.get("length") or rec.get("length")
+                tracks.append({
+                    "disc": disc,
+                    "no": t.get("position"),
+                    "title": t.get("title") or rec.get("title") or "",
+                    "length_seconds": round(length / 1000) if length else None,
+                    "recording_mbid": rec.get("id"),
+                })
+        if not tracks:
+            raise RuntimeError("MusicBrainz returned no tracks")
+        return tracks
+
     # -- build --
 
-    async def _tracklist(self, album_mbid, budget):
-        """Tracks of an album (release group) from cache or DroppedNeedle."""
+    async def _tracklist(self, album_mbid, budget, release_mbid=None):
+        """Tracks of an album from cache, DroppedNeedle, or MusicBrainz."""
         hit = self._tracks_cache.get(album_mbid)
-        if hit and time.time() - hit.get("at", 0) < TRACKS_TTL:
-            return hit["tracks"], None
+        cached = (hit or {}).get("tracks") or []
+        if cached and time.time() - hit.get("at", 0) < TRACKS_TTL:
+            return cached, None
         if budget["left"] <= 0:
-            return (hit or {}).get("tracks"), "not fetched yet"
+            return cached or None, "not fetched yet"
         budget["left"] -= 1
+        errors = []
+
+        async def from_dn(path):
+            data = await self._get(path, timeout=45.0)
+            return _parse_tracks(data)
+
+        tracks = []
         try:
-            data = await self._get("/api/v3/albums/%s/tracks" % album_mbid, timeout=45.0)
+            tracks = await from_dn("/api/v3/albums/%s/tracks" % album_mbid)
         except AuthError:
             raise
         except Exception as exc:  # noqa: BLE001
-            return (hit or {}).get("tracks"), "track list unavailable (%s)" % exc
-        tracks = []
-        for t in (data or {}).get("tracks") or []:
-            tracks.append({
-                "disc": t.get("disc_number") or 1,
-                "no": t.get("position"),
-                "title": t.get("title") or "",
-                "length_seconds": round(t["length"] / 1000) if t.get("length") else None,
-                "recording_mbid": t.get("recording_id"),
-            })
-        self._tracks_cache[album_mbid] = {"at": time.time(), "tracks": tracks}
-        return tracks, None
+            errors.append("DN tracks: %s" % exc)
+
+        if not tracks and release_mbid:
+            try:
+                tracks = await from_dn("/api/v3/albums/%s/editions/%s/tracks" % (album_mbid, release_mbid))
+            except AuthError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                errors.append("DN edition: %s" % exc)
+
+        if not tracks:
+            try:
+                eds = await self._get("/api/v3/albums/%s/editions" % album_mbid, timeout=45.0)
+                rid = (eds or {}).get("selected_release_mbid") or (eds or {}).get("pinned_release_mbid")
+                if not rid:
+                    items = (eds or {}).get("items") or []
+                    rid = items[0].get("mbid") or items[0].get("release_mbid") if items else None
+                if rid:
+                    tracks = await from_dn("/api/v3/albums/%s/editions/%s/tracks" % (album_mbid, rid))
+            except AuthError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                errors.append("DN editions: %s" % exc)
+
+        if not tracks:
+            try:
+                tracks = await self._mb_tracklist(album_mbid)
+                self.ctx.logger.info("track list for %s came from MusicBrainz (%s tracks)", album_mbid, len(tracks))
+            except Exception as exc:  # noqa: BLE001
+                errors.append("MusicBrainz: %s" % exc)
+
+        if tracks:
+            self._tracks_cache[album_mbid] = {"at": time.time(), "tracks": tracks}
+            return tracks, None
+        # Do not cache an empty result; try again next build.
+        note = "track list unavailable"
+        if errors:
+            note += " (%s)" % "; ".join(errors)
+            self.ctx.logger.info("no track list for %s: %s", album_mbid, "; ".join(errors))
+        return cached or None, note
 
     async def _paged_history(self, status):
         out = []
@@ -187,84 +295,93 @@ class WantedExport:
                 break
         return out
 
-    def _merge(self, entries, key, entry, source):
-        cur = entries.get(key)
-        if cur is None:
-            entry["sources"] = [source]
-            entries[key] = entry
-            return
-        if source not in cur["sources"]:
-            cur["sources"].append(source)
-        if STATUS_RANK.get(entry["status"], 9) < STATUS_RANK.get(cur["status"], 9):
-            cur["status"] = entry["status"]
-        for k, v in entry.items():
-            if k in ("sources", "status"):
-                continue
-            if cur.get(k) in (None, "", []) and v not in (None, "", []):
-                cur[k] = v
+    def _entry(self, typ, *, artist, album, title, year, mbid, release_group_mbid,
+               artist_mbid, release_mbid, status, wanted_kind, requested_by,
+               requested_at, last_error, duration_seconds=None, sources=None):
+        return {
+            "type": typ, "artist": artist or "", "album": album or "", "title": title or album or "",
+            "year": year, "mbid": mbid, "release_group_mbid": release_group_mbid,
+            "artist_mbid": artist_mbid, "release_mbid": release_mbid, "status": status,
+            "wanted_kind": wanted_kind, "requested_by": requested_by, "requested_at": requested_at,
+            "last_error": last_error, "duration_seconds": duration_seconds,
+            "sources": list(sources or []),
+        }
 
     async def _build(self, with_tracks=True):
         self._last_attempt = _iso(time.time())
-        entries = {}
+        entries = []
+        seen = set()
+
+        def add(entry):
+            typ, mbid = entry["type"], entry["mbid"]
+            if not mbid or (typ, mbid) in seen:
+                return
+            seen.add((typ, mbid))
+            entries.append(entry)
 
         wanted = await self._get("/api/v3/requests/wanted")
+        # Default: the Wanted tab's watches, watching and stopped, with the
+        # state the tab itself shows. Fulfilled ("Found") rows are left out.
         for it in (wanted or {}).get("items") or []:
             state = it.get("state")
-            if state == "fulfilled":
+            if state not in ("watching", "stopped"):
                 continue
-            self._merge(entries, ("album", it["musicbrainz_id"]), {
-                "type": "album", "artist": it.get("artist_name") or "", "album": it.get("album_title") or "",
-                "title": it.get("album_title") or "", "year": it.get("year"),
-                "mbid": it["musicbrainz_id"], "release_group_mbid": it["musicbrainz_id"],
-                "artist_mbid": it.get("artist_mbid"), "release_mbid": None,
-                "status": state or "watching", "wanted_kind": it.get("kind"),
-                "requested_by": it.get("user_name"), "requested_at": _iso(it.get("created_at")),
-                "last_error": None,
-            }, "wanted")
-        for it in (wanted or {}).get("retrying") or []:
-            self._merge(entries, ("album", it["musicbrainz_id"]), {
-                "type": "album", "artist": it.get("artist_name") or "", "album": it.get("album_title") or "",
-                "title": it.get("album_title") or "", "year": it.get("year"),
-                "mbid": it["musicbrainz_id"], "release_group_mbid": it["musicbrainz_id"],
-                "artist_mbid": it.get("artist_mbid"), "release_mbid": None,
-                "status": "retrying", "wanted_kind": None,
-                "requested_by": it.get("user_name"), "requested_at": None, "last_error": None,
-            }, "retrying")
+            add(self._entry(
+                "album", artist=it.get("artist_name"), album=it.get("album_title"),
+                title=it.get("album_title"), year=it.get("year"), mbid=it["musicbrainz_id"],
+                release_group_mbid=it["musicbrainz_id"], artist_mbid=it.get("artist_mbid"),
+                release_mbid=None, status=state, wanted_kind=it.get("kind"),
+                requested_by=it.get("user_name"), requested_at=_iso(it.get("created_at")),
+                last_error=None, sources=["wanted"],
+            ))
 
-        rows = []
-        for st in ("failed", "incomplete"):
-            rows.extend(await self._paged_history(st))
+        if self._include_retrying():
+            for it in (wanted or {}).get("retrying") or []:
+                add(self._entry(
+                    "album", artist=it.get("artist_name"), album=it.get("album_title"),
+                    title=it.get("album_title"), year=it.get("year"), mbid=it["musicbrainz_id"],
+                    release_group_mbid=it["musicbrainz_id"], artist_mbid=it.get("artist_mbid"),
+                    release_mbid=None, status="retrying", wanted_kind=None,
+                    requested_by=it.get("user_name"), requested_at=None, last_error=None,
+                    sources=["retrying"],
+                ))
+
+        extra_rows = []
+        if self._include_history():
+            for st in ("failed", "incomplete"):
+                extra_rows.extend(await self._paged_history(st))
         if self._in_progress():
             act = await self._get("/api/v3/requests/active")
-            rows.extend((act or {}).get("items") or [])
-        for it in rows:
+            extra_rows.extend((act or {}).get("items") or [])
+        for it in extra_rows:
             if it.get("in_library"):
                 continue
             is_track = it.get("request_kind") == "track"
-            status = it.get("status") or "failed"
+            typ = "single" if is_track else "album"
             mbid = it["musicbrainz_id"]
+            # A wanted watch for the same album already represents the tab.
+            if (typ, mbid) in seen or (not is_track and ("album", mbid) in seen):
+                continue
             rg = it.get("track_release_group_mbid") if is_track else mbid
-            self._merge(entries, ("single" if is_track else "album", mbid), {
-                "type": "single" if is_track else "album",
-                "artist": it.get("artist_name") or "",
-                "album": it.get("album_title") or "",
-                "title": (it.get("track_title") or "") if is_track else (it.get("album_title") or ""),
-                "year": it.get("year"), "mbid": mbid, "release_group_mbid": rg,
-                "artist_mbid": it.get("artist_mbid"), "release_mbid": it.get("release_mbid"),
-                "status": status, "wanted_kind": None,
-                "requested_by": it.get("requested_by_name"), "requested_at": _iso(it.get("requested_at")),
-                "last_error": it.get("error_message"),
-                "duration_seconds": it.get("duration_seconds"),
-            }, "history" if status in ("failed", "incomplete") else "active")
+            status = it.get("status") or "failed"
+            add(self._entry(
+                typ, artist=it.get("artist_name"), album=it.get("album_title"),
+                title=(it.get("track_title") or "") if is_track else (it.get("album_title") or ""),
+                year=it.get("year"), mbid=mbid, release_group_mbid=rg,
+                artist_mbid=it.get("artist_mbid"), release_mbid=it.get("release_mbid"),
+                status=status, wanted_kind=None, requested_by=it.get("requested_by_name"),
+                requested_at=_iso(it.get("requested_at")), last_error=it.get("error_message"),
+                duration_seconds=it.get("duration_seconds"),
+                sources=["history" if status in ("failed", "incomplete") else "active"],
+            ))
 
         budget = {"left": MAX_NEW_TRACKLISTS_PER_BUILD if with_tracks else 0}
         out = []
-        for e in sorted(entries.values(), key=lambda x: (x["artist"].lower(), (x["album"] or x["title"]).lower())):
-            e.setdefault("duration_seconds", None)
+        for e in sorted(entries, key=lambda x: (x["artist"].lower(), (x["album"] or x["title"]).lower())):
             tracks, note = [], None
             rg = e.get("release_group_mbid")
             if rg and with_tracks:
-                full, note = await self._tracklist(rg, budget)
+                full, note = await self._tracklist(rg, budget, e.get("release_mbid"))
                 full = full or []
                 if e["type"] == "album":
                     tracks = full
@@ -274,7 +391,7 @@ class WantedExport:
                         tracks = [dict(match[0], title=e["title"] or match[0]["title"])]
                     elif e["title"]:
                         low = e["title"].strip().lower()
-                        tracks = [t for t in full if t["title"].strip().lower() == low][:1]
+                        tracks = [t for t in full if (t["title"] or "").strip().lower() == low][:1]
             elif rg and not with_tracks:
                 cached = (self._tracks_cache.get(rg) or {}).get("tracks")
                 if cached and e["type"] == "album":
@@ -282,6 +399,7 @@ class WantedExport:
             if e["type"] == "single" and not tracks and e["title"]:
                 tracks = [{"disc": 1, "no": None, "title": e["title"],
                            "length_seconds": e.get("duration_seconds"), "recording_mbid": e["mbid"]}]
+                note = None
             e["tracks"] = tracks
             e["track_count"] = len(tracks)
             if note and e["type"] == "album" and not tracks:
